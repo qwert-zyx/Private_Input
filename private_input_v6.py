@@ -7,6 +7,7 @@ import tkinter as tk
 import winreg
 from ctypes import wintypes
 from datetime import datetime
+from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
 try:
@@ -139,6 +140,102 @@ VK_LMENU = 0xA4
 VK_RMENU = 0xA5
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+imm32 = ctypes.WinDLL("imm32", use_last_error=True)
+
+# ---------- 输入法（IME）相关：接管拼音显示，去掉输入法自带的白色拼音框 ----------
+WM_IME_STARTCOMPOSITION = 0x010D
+WM_IME_ENDCOMPOSITION = 0x010E
+WM_IME_COMPOSITION = 0x010F
+WM_IME_SETCONTEXT = 0x0281
+GCS_COMPSTR = 0x0008
+GCS_RESULTSTR = 0x0800
+ISC_SHOWUICOMPOSITIONWINDOW = 0x80000000
+CFS_POINT = 0x0002
+CFS_EXCLUDE = 0x0080
+GWLP_WNDPROC = -4
+GA_ROOT = 2
+
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class COMPOSITIONFORM(ctypes.Structure):
+    _fields_ = [("dwStyle", wintypes.DWORD), ("ptCurrentPos", wintypes.POINT), ("rcArea", wintypes.RECT)]
+
+
+class CANDIDATEFORM(ctypes.Structure):
+    _fields_ = [("dwIndex", wintypes.DWORD), ("dwStyle", wintypes.DWORD), ("ptCurrentPos", wintypes.POINT), ("rcArea", wintypes.RECT)]
+
+
+if ctypes.sizeof(ctypes.c_void_p) == 8:
+    _SetWindowLongPtrW = user32.SetWindowLongPtrW
+else:
+    _SetWindowLongPtrW = user32.SetWindowLongW
+_SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+_SetWindowLongPtrW.restype = ctypes.c_void_p
+user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallWindowProcW.restype = LRESULT
+user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.DefWindowProcW.restype = LRESULT
+user32.GetFocus.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+imm32.ImmGetContext.argtypes = [wintypes.HWND]
+imm32.ImmGetContext.restype = ctypes.c_void_p
+imm32.ImmReleaseContext.argtypes = [wintypes.HWND, ctypes.c_void_p]
+imm32.ImmGetCompositionStringW.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+imm32.ImmGetCompositionStringW.restype = wintypes.LONG
+imm32.ImmSetCompositionWindow.argtypes = [ctypes.c_void_p, ctypes.POINTER(COMPOSITIONFORM)]
+imm32.ImmSetCandidateWindow.argtypes = [ctypes.c_void_p, ctypes.POINTER(CANDIDATEFORM)]
+
+
+def imm_get_string(himc, index):
+    size = imm32.ImmGetCompositionStringW(himc, index, None, 0)
+    if size <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(size // 2 + 1)
+    imm32.ImmGetCompositionStringW(himc, index, buf, size)
+    return buf.value
+
+
+class WndProcHook:
+    """子类化窗口过程。回调里只做 Win32 调用和放队列，不调用 Tk（避免重入崩溃）。"""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.old = {}
+        self._proc = WNDPROC(self._wndproc)
+
+    def attach(self, hwnd):
+        if not hwnd or hwnd in self.old:
+            return
+        old = _SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ctypes.cast(self._proc, ctypes.c_void_p).value)
+        if old:
+            self.old[hwnd] = old
+
+    def detach_all(self):
+        for hwnd, old in list(self.old.items()):
+            try:
+                _SetWindowLongPtrW(hwnd, GWLP_WNDPROC, old)
+            except Exception:
+                pass
+        self.old.clear()
+
+    def call_orig(self, hwnd, msg, wp, lp):
+        old = self.old.get(hwnd)
+        if old:
+            return user32.CallWindowProcW(old, hwnd, msg, wp, lp)
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        try:
+            result = self.handler(hwnd, msg, wp, lp)
+            if result is not None:
+                return result
+        except Exception as e:
+            debug_log(f"wndproc 异常: {e}")
+        return self.call_orig(hwnd, msg, wp, lp)
 
 
 def debug_log(message: str):
@@ -340,7 +437,14 @@ class PrivateStealthInputV2:
         self.status_var = None
         self.alpha_save_job = None
 
+        self.ime_events = queue.SimpleQueue()
+        self.ime_composing = False
+        self.ime_comp_text = ""
+        self.ime_anchor = None
+        self.ime_hook = WndProcHook(self._on_ime_message)
+
         self._setup_ui()
+        self._setup_ime()
         self._apply_theme(dark=False)
         self._setup_tray()
         self._register_hotkeys()
@@ -411,6 +515,134 @@ class PrivateStealthInputV2:
         self.copy_menu.add_command(label="剪切", command=self._cut_current_selection)
         self.copy_menu.add_separator()
         self.copy_menu.add_command(label="全选", command=self.select_all)
+
+    # ---------- 方法1：接管输入法拼音显示 ----------
+    def _setup_ime(self):
+        comp_font = tkfont.Font(self.root, font=self.entry.cget("font"))
+        comp_font.configure(underline=True)
+        self.ime_comp_font = comp_font
+        self.ime_label = tk.Label(self.frame, text="", font=comp_font, bd=0, padx=0, pady=0, highlightthickness=0, anchor="w")
+        self.ime_hook.attach(self.entry.winfo_id())
+        self._poll_ime()
+
+    def _on_ime_message(self, hwnd, msg, wp, lp):
+        # 运行在窗口过程里：只做 Win32 调用和放队列
+        if msg == WM_IME_SETCONTEXT and wp:
+            return self.ime_hook.call_orig(hwnd, msg, wp, lp & ~ISC_SHOWUICOMPOSITIONWINDOW)
+        if msg == WM_IME_STARTCOMPOSITION:
+            self.ime_composing = True
+            self._place_ime_windows(hwnd)
+            return 0
+        if msg == WM_IME_COMPOSITION:
+            himc = imm32.ImmGetContext(hwnd)
+            if himc:
+                try:
+                    if lp & GCS_RESULTSTR:
+                        result = imm_get_string(himc, GCS_RESULTSTR)
+                        if result:
+                            self.ime_events.put(("result", result))
+                    if lp & GCS_COMPSTR:
+                        self.ime_events.put(("comp", imm_get_string(himc, GCS_COMPSTR)))
+                    elif lp & GCS_RESULTSTR or not lp:
+                        self.ime_events.put(("comp", ""))
+                finally:
+                    imm32.ImmReleaseContext(hwnd, himc)
+            self._place_ime_windows(hwnd)
+            return 0
+        if msg == WM_IME_ENDCOMPOSITION:
+            self.ime_composing = False
+            self.ime_events.put(("comp", ""))
+            return 0
+        return None
+
+    def _place_ime_windows(self, hwnd):
+        if not self.ime_anchor:
+            return
+        x, top, bottom, width = self.ime_anchor
+        pt = wintypes.POINT(x, top)
+        user32.ScreenToClient(hwnd, ctypes.byref(pt))
+        h = bottom - top
+        himc = imm32.ImmGetContext(hwnd)
+        if not himc:
+            return
+        try:
+            comp = COMPOSITIONFORM()
+            comp.dwStyle = CFS_POINT
+            comp.ptCurrentPos = wintypes.POINT(pt.x, pt.y)
+            imm32.ImmSetCompositionWindow(himc, ctypes.byref(comp))
+            cand = CANDIDATEFORM()
+            cand.dwIndex = 0
+            cand.dwStyle = CFS_EXCLUDE
+            cand.ptCurrentPos = wintypes.POINT(pt.x, pt.y + h)
+            cand.rcArea = wintypes.RECT(pt.x, pt.y, pt.x + max(1, width), pt.y + h)
+            imm32.ImmSetCandidateWindow(himc, ctypes.byref(cand))
+        finally:
+            imm32.ImmReleaseContext(hwnd, himc)
+
+    def _caret_x(self):
+        try:
+            bbox = self.entry.bbox("insert")
+            if bbox:
+                return int(bbox[0])
+        except Exception:
+            pass
+        return 1
+
+    def _poll_ime(self):
+        try:
+            focus = user32.GetFocus()
+            if focus and focus not in self.ime_hook.old:
+                entry_root = user32.GetAncestor(self.entry.winfo_id(), GA_ROOT)
+                if entry_root and user32.GetAncestor(focus, GA_ROOT) == entry_root:
+                    self.ime_hook.attach(focus)
+
+            changed = False
+            while True:
+                try:
+                    kind, data = self.ime_events.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "result":
+                    self._on_ime_result(data)
+                elif kind == "comp":
+                    self.ime_comp_text = data
+                    changed = True
+
+            caret_x = self._caret_x()
+            width = self.ime_comp_font.measure(self.ime_comp_text) if self.ime_comp_text else 1
+            self.ime_anchor = (
+                self.entry.winfo_rootx() + caret_x,
+                self.entry.winfo_rooty(),
+                self.entry.winfo_rooty() + self.entry.winfo_height(),
+                width,
+            )
+            if changed:
+                if self.ime_comp_text:
+                    self.ime_label.configure(text=self.ime_comp_text)
+                    self.ime_label.place(in_=self.entry, x=caret_x, y=0, relheight=1.0)
+                    self.ime_label.lift()
+                else:
+                    self.ime_label.place_forget()
+        except Exception as e:
+            debug_log(f"IME 轮询异常: {e}")
+        self.ime_poll_job = self.root.after(10, self._poll_ime)
+
+    def _on_ime_result(self, text: str):
+        text = self._normalize_text(text)
+        if not text:
+            return
+        if self.visible_text:
+            try:
+                self.entry.delete("sel.first", "sel.last")
+            except Exception:
+                pass
+            self.entry.insert("insert", text)
+            self._sync_real_text_from_entry()
+            return
+        if self.hidden_select_all:
+            self.real_text = ""
+            self.hidden_select_all = False
+        self.real_text += text
 
     def _normalize_text(self, text: str) -> str:
         if not text:
@@ -497,6 +729,8 @@ class PrivateStealthInputV2:
         return self._cut_current_selection()
 
     def _on_entry_keypress(self, event: tk.Event):
+        if self.ime_composing:
+            return "break"
         if self.visible_text:
             self.hidden_select_all = False
             return
@@ -553,6 +787,8 @@ class PrivateStealthInputV2:
         self.drag_area.configure(bg=drag_bg)
         self.ctrl.configure(bg=panel_bg)
         self.entry.configure(bg=entry_bg, fg=entry_fg, insertbackground=entry_fg, disabledbackground=entry_bg, disabledforeground=entry_fg)
+        if getattr(self, "ime_label", None) is not None:
+            self.ime_label.configure(bg=entry_bg, fg=entry_fg)
 
         for btn in (self.btn_theme, self.btn_toggle):
             btn.configure(bg=btn_bg, fg=btn_fg, activebackground=btn_active_bg, activeforeground=btn_active_fg)
@@ -998,6 +1234,7 @@ class PrivateStealthInputV2:
             self.alpha_save_job = None
             self._save_config()
         self._unregister_hotkeys()
+        self.ime_hook.detach_all()
         self._shutdown_tray()
         self.close_settings_window()
         self.root.destroy()
