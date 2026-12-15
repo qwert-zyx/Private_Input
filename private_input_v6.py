@@ -25,6 +25,10 @@ except Exception:
 HIDE_CHAR = "\u200b"
 WINDOW_ALPHA = 0.15
 WINDOW_GEOMETRY = "360x84+24+700"
+MIN_FIND_DURATION_MS = 100
+MAX_FIND_DURATION_MS = 3000
+SHAKE_OFFSETS = (7, 0, -7, 0)
+SHAKE_INTERVAL_MS = 40
 DEBUG_LOG = False
 REGISTRY_PATH = r"Software\PrivateInput"
 
@@ -68,6 +72,8 @@ DEFAULT_HOTKEYS = {
 
 DEFAULT_PREFS = {
     "startup_hidden": False,
+    "startup_highlight": True,
+    "find_duration_ms": 400,
     "window_alpha": WINDOW_ALPHA,
     "auto_hide_ms": 0,
     "use_long_press": False,
@@ -154,6 +160,10 @@ CFS_POINT = 0x0002
 CFS_EXCLUDE = 0x0080
 GWLP_WNDPROC = -4
 GA_ROOT = 2
+SPI_GETWORKAREA = 0x0030
+SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -180,6 +190,12 @@ user32.DefWindowProcW.restype = LRESULT
 user32.GetFocus.restype = wintypes.HWND
 user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetAncestor.restype = wintypes.HWND
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+user32.SystemParametersInfoW.restype = wintypes.BOOL
 user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 imm32.ImmGetContext.argtypes = [wintypes.HWND]
 imm32.ImmGetContext.restype = ctypes.c_void_p
@@ -417,6 +433,10 @@ class PrivateStealthInputV2:
 
         self.hotkeys, self.prefs = self._load_config()
         self.startup_hidden = bool(self.prefs["startup_hidden"])
+        self.startup_highlight = bool(self.prefs["startup_highlight"])
+        self.find_duration_ms = int(self.prefs["find_duration_ms"])
+        if self.startup_hidden:
+            self.root.withdraw()
         self.window_alpha = float(self.prefs["window_alpha"])
         self.auto_hide_ms = int(self.prefs["auto_hide_ms"])
         self.use_long_press = bool(self.prefs["use_long_press"])
@@ -424,6 +444,7 @@ class PrivateStealthInputV2:
 
         self.hotkey_events = queue.Queue()
         self.hotkey_worker = None
+        self.closing = False
 
         self.settings_window = None
         self.settings_vars = {}
@@ -436,6 +457,9 @@ class PrivateStealthInputV2:
         self.tray_thread = None
         self.status_var = None
         self.alpha_save_job = None
+        self.find_job = None
+        self.find_state = None
+        self.startup_highlight_job = None
 
         self.ime_events = queue.SimpleQueue()
         self.ime_composing = False
@@ -449,14 +473,20 @@ class PrivateStealthInputV2:
         self._setup_tray()
         self._register_hotkeys()
         self._poll_hotkey_messages()
-        if self.startup_hidden:
-            self.root.after(10, self.quick_hide)
+        if self.startup_highlight and not self.startup_hidden:
+            self.startup_highlight_job = self.root.after_idle(self._highlight_on_startup)
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def _setup_ui(self):
         self.root.title("Private Input")
         self.root.geometry(WINDOW_GEOMETRY)
+        if self.startup_highlight and not self.startup_hidden:
+            work_area = wintypes.RECT()
+            if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(work_area), 0):
+                x = max(0, work_area.left + 24)
+                y = max(0, work_area.bottom - 84 - 16)
+                self.root.geometry(f"+{x}+{y}")
         self.root.resizable(False, False)
 
         self.root.attributes("-topmost", False)
@@ -810,6 +840,7 @@ class PrivateStealthInputV2:
             return
         menu = pystray.Menu(
             pystray.MenuItem("显示窗口", lambda icon, item: self._run_on_ui(self.quick_show), default=True),
+            pystray.MenuItem("快速查找", lambda icon, item: self._run_on_ui(self.quick_find)),
             pystray.MenuItem("显/隐文字", lambda icon, item: self._run_on_ui(self.toggle_text_visibility)),
             pystray.MenuItem("显/隐窗口", lambda icon, item: self._run_on_ui(self.toggle_window_visibility)),
             pystray.MenuItem("底色换色", lambda icon, item: self._run_on_ui(self.toggle_theme)),
@@ -819,12 +850,12 @@ class PrivateStealthInputV2:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("退出", lambda icon, item: self._run_on_ui(self.on_close)),
         )
-        self.tray_icon = pystray.Icon("private_input_v2", self._create_tray_image(), "Private Input V2", menu)
+        self.tray_icon = pystray.Icon("private_input_v8", self._create_tray_image(), "Private Input V8", menu)
         self.tray_thread = threading.Thread(target=self.tray_icon.run, daemon=True)
         self.tray_thread.start()
 
     def _run_on_ui(self, callback):
-        self.root.after(0, callback)
+        self.hotkey_events.put(("tray_action", callback))
 
     def _shutdown_tray(self):
         if self.tray_icon:
@@ -843,6 +874,7 @@ class PrivateStealthInputV2:
             widget.bind("<B3-Motion>", self._on_drag, add="+")
 
     def _start_drag(self, event):
+        self._finish_find()
         self.drag_offset_x = event.x_root - self.root.winfo_x()
         self.drag_offset_y = event.y_root - self.root.winfo_y()
 
@@ -860,7 +892,7 @@ class PrivateStealthInputV2:
                         if isinstance(val, str) and val.strip():
                             _m, _vk, canonical = parse_hotkey_text(val.strip())
                             hotkeys[action] = canonical
-                    except FileNotFoundError:
+                    except (OSError, ValueError):
                         pass
 
                 for name, default in DEFAULT_PREFS.items():
@@ -872,11 +904,12 @@ class PrivateStealthInputV2:
                             prefs[name] = float(val)
                         else:
                             prefs[name] = int(val)
-                    except FileNotFoundError:
+                    except (OSError, TypeError, ValueError, OverflowError):
                         pass
-        except FileNotFoundError:
+        except OSError:
             pass
         prefs["window_alpha"] = max(0.05, min(1.0, float(prefs["window_alpha"])))
+        prefs["find_duration_ms"] = max(MIN_FIND_DURATION_MS, min(MAX_FIND_DURATION_MS, prefs["find_duration_ms"]))
         prefs["auto_hide_ms"] = max(0, min(600000, int(prefs["auto_hide_ms"])))
         prefs["long_press_ms"] = max(100, min(3000, int(prefs["long_press_ms"])))
         return hotkeys, prefs
@@ -887,6 +920,8 @@ class PrivateStealthInputV2:
                 for action, val in self.hotkeys.items():
                     winreg.SetValueEx(key, f"hotkey_{action}", 0, winreg.REG_SZ, str(val))
                 winreg.SetValueEx(key, "startup_hidden", 0, winreg.REG_DWORD, int(bool(self.startup_hidden)))
+                winreg.SetValueEx(key, "startup_highlight", 0, winreg.REG_DWORD, int(bool(self.startup_highlight)))
+                winreg.SetValueEx(key, "find_duration_ms", 0, winreg.REG_DWORD, self.find_duration_ms)
                 winreg.SetValueEx(key, "window_alpha", 0, winreg.REG_SZ, f"{self.window_alpha:.2f}")
                 winreg.SetValueEx(key, "auto_hide_ms", 0, winreg.REG_DWORD, int(self.auto_hide_ms))
                 winreg.SetValueEx(key, "use_long_press", 0, winreg.REG_DWORD, int(bool(self.use_long_press)))
@@ -926,7 +961,11 @@ class PrivateStealthInputV2:
                 break
             if event[0] == "hotkey_action":
                 self._trigger_action(event[1])
-        self.root.after(30, self._poll_hotkey_messages)
+            elif event[0] == "tray_action":
+                event[1]()
+                if self.closing:
+                    return
+        self.hotkey_poll_job = self.root.after(30, self._poll_hotkey_messages)
 
     def _trigger_action(self, action: str):
         if action == ACTION_TOGGLE_TEXT:
@@ -945,7 +984,8 @@ class PrivateStealthInputV2:
         if abs(value - self.window_alpha) < 1e-6:
             return
         self.window_alpha = value
-        self.root.attributes("-alpha", self.window_alpha)
+        if self.find_state is None:
+            self.root.attributes("-alpha", self.window_alpha)
         if self.settings_pref_vars and "window_alpha" in self.settings_pref_vars:
             try:
                 self.settings_pref_vars["window_alpha"].set(self.window_alpha)
@@ -987,10 +1027,13 @@ class PrivateStealthInputV2:
         self.hidden_select_all = False
         self.entry.icursor("end")
         self.entry.xview_moveto(1.0)
+        self._schedule_text_hide()
+
+    def _schedule_text_hide(self):
         if self.hide_job:
             self.root.after_cancel(self.hide_job)
         self.hide_job = None
-        if self.auto_hide_ms > 0:
+        if self.visible_text and self.auto_hide_ms > 0:
             self.hide_job = self.root.after(self.auto_hide_ms, self.hide_text)
 
     def hide_text(self):
@@ -1003,15 +1046,70 @@ class PrivateStealthInputV2:
             self.root.after_cancel(self.hide_job)
             self.hide_job = None
 
+    def _highlight_on_startup(self):
+        self.startup_highlight_job = None
+        if self.root.state() == "normal":
+            self._start_find(keep_topmost=False)
+
+    def quick_find(self):
+        self._start_find(keep_topmost=True)
+
+    def _start_find(self, keep_topmost):
+        self._finish_find()
+        was_topmost = bool(self.root.attributes("-topmost"))
+        self.root.attributes("-alpha", 1.0)
+        self.root.attributes("-topmost", True)
+        self.root.deiconify()
+        self.root.lift()
+        self.root.update_idletasks()
+
+        hwnd = user32.GetAncestor(self.root.winfo_id(), GA_ROOT)
+        rect = wintypes.RECT()
+        origin = (rect.left, rect.top) if hwnd and user32.GetWindowRect(hwnd, ctypes.byref(rect)) else None
+        self.find_state = (hwnd, origin, was_topmost or keep_topmost)
+        self._shake_find(time.monotonic() + self.find_duration_ms / 1000, 0)
+
+    def _shake_find(self, deadline, step):
+        self.find_job = None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            self._finish_find()
+            return
+        hwnd, origin, _topmost = self.find_state
+        if origin is not None:
+            self._move_find_window(hwnd, origin[0] + SHAKE_OFFSETS[step % len(SHAKE_OFFSETS)], origin[1])
+        delay = max(1, min(SHAKE_INTERVAL_MS, round(remaining * 1000)))
+        self.find_job = self.root.after(delay, self._shake_find, deadline, step + 1)
+
+    @staticmethod
+    def _move_find_window(hwnd, x, y):
+        user32.SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+
+    def _finish_find(self):
+        if self.find_state is None:
+            return
+        if self.find_job is not None:
+            self.root.after_cancel(self.find_job)
+            self.find_job = None
+        hwnd, origin, topmost = self.find_state
+        self.find_state = None
+        if origin is not None:
+            self._move_find_window(hwnd, *origin)
+        self.root.attributes("-alpha", self.window_alpha)
+        self.root.attributes("-topmost", topmost)
+
     def quick_show(self):
+        self._finish_find()
+        was_topmost = bool(self.root.attributes("-topmost"))
         self.root.deiconify()
         self.root.attributes("-topmost", True)
         self.root.lift()
         self.root.focus_force()
         self.entry.focus_set()
-        self.root.attributes("-topmost", False)
+        self.root.attributes("-topmost", was_topmost)
 
     def quick_hide(self):
+        self._finish_find()
         self.root.withdraw()
 
     def toggle_window_visibility(self):
@@ -1021,7 +1119,7 @@ class PrivateStealthInputV2:
             self.quick_hide()
 
     def minimize_window(self):
-        self.root.iconify()
+        self.quick_hide()
 
     def open_settings_window(self):
         if self.settings_window and self.settings_window.winfo_exists():
@@ -1036,12 +1134,15 @@ class PrivateStealthInputV2:
         self.settings_window.resizable(False, False)
         self.settings_window.attributes("-alpha", 1.0)
         self.settings_window.overrideredirect(False)
-        self.settings_window.transient(self.root)
+        if self.root.state() == "normal":
+            self.settings_window.transient(self.root)
         self.settings_window.grab_set()
 
         self.settings_edit_hotkeys = dict(self.hotkeys)
         self.settings_pref_vars = {
             "startup_hidden": tk.BooleanVar(value=self.startup_hidden),
+            "startup_highlight": tk.BooleanVar(value=self.startup_highlight),
+            "find_duration_ms": tk.StringVar(value=str(self.find_duration_ms)),
             "window_alpha": tk.DoubleVar(value=self.window_alpha),
             "auto_hide_ms": tk.IntVar(value=self.auto_hide_ms),
             "use_long_press": tk.BooleanVar(value=self.use_long_press),
@@ -1094,6 +1195,14 @@ class PrivateStealthInputV2:
         ttk.Separator(content, orient="horizontal").pack(fill="x", pady=(10, 8))
         ttk.Label(content, text="其他设置", font=("Segoe UI", 10, "bold")).pack(anchor="w")
         ttk.Checkbutton(content, text="启动时隐藏窗口", variable=self.settings_pref_vars["startup_hidden"]).pack(anchor="w", pady=(6, 2))
+        ttk.Checkbutton(content, text="启动时醒目提示（隐藏优先）", variable=self.settings_pref_vars["startup_highlight"]).pack(anchor="w", pady=(2, 2))
+
+        find_row = ttk.Frame(content)
+        find_row.pack(fill="x", pady=4)
+        ttk.Label(find_row, text="提示时长(ms)").pack(side="left")
+        ttk.Spinbox(find_row, from_=MIN_FIND_DURATION_MS, to=MAX_FIND_DURATION_MS, increment=50,
+                    textvariable=self.settings_pref_vars["find_duration_ms"], width=8).pack(side="left", padx=(10, 0))
+        ttk.Label(find_row, text="启动提示和快速查找共用").pack(side="left", padx=(8, 0))
 
         alpha_row = ttk.Frame(content)
         alpha_row.pack(fill="x", pady=4)
@@ -1171,7 +1280,18 @@ class PrivateStealthInputV2:
             return
 
         try:
+            new_find_duration = int(self.settings_pref_vars["find_duration_ms"].get())
+        except ValueError:
+            new_find_duration = 0
+        if not (MIN_FIND_DURATION_MS <= new_find_duration <= MAX_FIND_DURATION_MS):
+            message = f"提示时长请输入 {MIN_FIND_DURATION_MS}–{MAX_FIND_DURATION_MS} 毫秒之间的整数"
+            self.settings_status_var.set(f"保存失败：{message}")
+            messagebox.showerror("保存失败", message, parent=self.settings_window)
+            return
+
+        try:
             new_startup_hidden = bool(self.settings_pref_vars["startup_hidden"].get())
+            new_startup_highlight = bool(self.settings_pref_vars["startup_highlight"].get())
             new_alpha = float(self.settings_pref_vars["window_alpha"].get())
             new_auto_hide = int(self.settings_pref_vars["auto_hide_ms"].get())
             new_use_long_press = bool(self.settings_pref_vars["use_long_press"].get())
@@ -1193,8 +1313,12 @@ class PrivateStealthInputV2:
 
         self.hotkeys.update(normalized)
         self.startup_hidden = new_startup_hidden
+        self.startup_highlight = new_startup_highlight
+        self.find_duration_ms = new_find_duration
         self._set_window_alpha(new_alpha, save_later=False)
-        self.auto_hide_ms = new_auto_hide
+        if self.auto_hide_ms != new_auto_hide:
+            self.auto_hide_ms = new_auto_hide
+            self._schedule_text_hide()
         self.use_long_press = new_use_long_press
         self.long_press_ms = new_long_press_ms
 
@@ -1229,6 +1353,13 @@ class PrivateStealthInputV2:
         self.copy_menu.tk_popup(event.x_root, event.y_root)
 
     def on_close(self):
+        if self.closing:
+            return
+        self.closing = True
+        self._finish_find()
+        for job in (self.startup_highlight_job, self.hotkey_poll_job, self.ime_poll_job, self.hide_job):
+            if job is not None:
+                self.root.after_cancel(job)
         if self.alpha_save_job:
             self.root.after_cancel(self.alpha_save_job)
             self.alpha_save_job = None
